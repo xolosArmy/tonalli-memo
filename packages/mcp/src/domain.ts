@@ -6,7 +6,8 @@ import {
   EXCLUDED_PROOFS,
   LIMITS,
   NOT_ASSERTED,
-  STATIC_ALIAS_TO_PROFILE
+  STATIC_ALIAS_TO_PROFILE,
+  TXID_PATTERN
 } from "./constants.js";
 import {
   enforceOutputInvariants,
@@ -461,6 +462,15 @@ export class ReadOnlyMemoService {
     }
     if (sourceResult.status === "ABSENT") {
       return buildErrorOutput("verify_memo_identity", "MEMO_NOT_FOUND");
+    }
+
+    const recordTxid = sourceResult.record.transaction?.txid;
+    if (
+      typeof recordTxid !== "string" ||
+      !TXID_PATTERN.test(recordTxid) ||
+      recordTxid !== input.txid
+    ) {
+      return buildErrorOutput("verify_memo_identity", "INTERNAL_ERROR");
     }
 
     let provenance: Provenance;

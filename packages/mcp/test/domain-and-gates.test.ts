@@ -426,6 +426,53 @@ describe("ReadOnlyMemoService domain & security gates (G-02..G-12)", () => {
     }
   });
 
+  it("fails closed with INTERNAL_ERROR when verify_memo_identity receives a record for a different txid (I-02 / P1)", async () => {
+    const mismatchedRecord = makeSourceRecord(TXID_2, true, "VERIFIED");
+    const records = new Map<string, SourceMemoRecord>([
+      [TXID_1, mismatchedRecord]
+    ]);
+    const service = new ReadOnlyMemoService({
+      source: new InMemoryReadOnlyMemoSource({
+        registry: FIXTURE_REGISTRY,
+        recordsByTxid: records
+      })
+    });
+
+    const result = await service.verifyMemoIdentity({
+      txid: TXID_1,
+      expectedAlias: "xolosarmy.xec",
+      expectedAddress: AUTH_ADDR_XA
+    });
+
+    expect(result.outcome).toBe("error");
+    if (result.outcome === "error") {
+      expect(result.code).toBe("INTERNAL_ERROR");
+      expect(result.notAsserted.signature).toBe("NOT_PERFORMED");
+    }
+
+    const missingTxidRecord = {
+      ...makeSourceRecord(TXID_1, true, "VERIFIED"),
+      transaction: {
+        ...makeSourceRecord(TXID_1, true, "VERIFIED").transaction,
+        txid: ""
+      }
+    };
+    const missingService = new ReadOnlyMemoService({
+      source: new InMemoryReadOnlyMemoSource({
+        registry: FIXTURE_REGISTRY,
+        recordsByTxid: new Map([[TXID_1, missingTxidRecord]])
+      })
+    });
+    const missingRes = await missingService.verifyMemoIdentity({
+      txid: TXID_1,
+      expectedProfileCode: "xa"
+    });
+    expect(missingRes.outcome).toBe("error");
+    if (missingRes.outcome === "error") {
+      expect(missingRes.code).toBe("INTERNAL_ERROR");
+    }
+  });
+
   it("enforces RATE_LIMIT_EXCEEDED when rate limiter denies request", async () => {
     const service = new ReadOnlyMemoService({
       source: new InMemoryReadOnlyMemoSource(),

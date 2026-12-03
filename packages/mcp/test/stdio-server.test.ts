@@ -104,8 +104,15 @@ describe("ReadOnlyMcpServer & StdioMcpTransport (offline end-to-end)", () => {
     const discover = responses[0];
     expect(discover && "result" in discover).toBe(true);
     if (discover && "result" in discover) {
-      expect(discover.result.protocolVersion).toBe(MCP_PROTOCOL_VERSION);
-      expect(discover.result.toolOrder).toEqual([...TOOL_ORDER]);
+      expect(discover.result.resultType).toBe("complete");
+      expect(discover.result.supportedVersions).toEqual([MCP_PROTOCOL_VERSION]);
+      expect("supportedProtocolVersions" in discover.result).toBe(false);
+      const meta = discover.result._meta as Record<string, unknown>;
+      expect(meta["io.modelcontextprotocol/serverInfo"]).toEqual({
+        name: "@tonalli-memo/mcp",
+        version: "0.0.0"
+      });
+      expect(meta["tonalli-memo/toolOrder"]).toEqual([...TOOL_ORDER]);
     }
 
     const listResp = responses[1];
@@ -211,5 +218,114 @@ describe("ReadOnlyMcpServer & StdioMcpTransport (offline end-to-end)", () => {
     expect("error" in responses[1]! && responses[1]!.error.code).toBe(-32600);
     expect("error" in responses[2]! && responses[2]!.error.code).toBe(-32601);
     expect("error" in responses[3]! && responses[3]!.error.code).toBe(-32602);
+  });
+
+  it("rejects incompatible MCP protocol versions with JSON-RPC error -32022", async () => {
+    const server = new ReadOnlyMcpServer({
+      source: new InMemoryReadOnlyMemoSource({
+        feedItems: [makeItem(TXID_1, "Versioned request")]
+      })
+    });
+
+    // Compatible 2026-07-28 succeeds
+    const okResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: {
+        name: "list_memos",
+        arguments: { limit: 5 },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION
+        }
+      }
+    });
+    expect(okResp && "result" in okResp).toBe(true);
+
+    // Incompatible versions are rejected with -32022 before dispatch
+    for (const badVersion of ["2025-11-25", "2024-11-05", 123, null]) {
+      const errResp = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "list_memos",
+          arguments: { limit: 5 },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": badVersion
+          }
+        }
+      });
+      expect(errResp && "error" in errResp).toBe(true);
+      if (errResp && "error" in errResp) {
+        expect(errResp.error.code).toBe(-32022);
+        expect(errResp.error.data?.supportedVersions).toEqual([
+          MCP_PROTOCOL_VERSION
+        ]);
+        expect(errResp.error.data?.requestedVersion).toBe(badVersion);
+      }
+    }
+  });
+
+  it("never emits a JSON-RPC message exceeding 65536 UTF-8 bytes even with huge request ids", async () => {
+    const hugeId = "z".repeat(70000);
+    const server = new ReadOnlyMcpServer({
+      source: new InMemoryReadOnlyMemoSource({
+        feedItems: [makeItem(TXID_1, "Small payload")]
+      })
+    });
+
+    // tools/call with 70,000-byte id
+    const toolResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: hugeId,
+      method: "tools/call",
+      params: { name: "list_memos", arguments: { limit: 1 } }
+    });
+    expect(toolResp).not.toBeNull();
+    if (toolResp) {
+      expect(utf8ByteLength(toolResp)).toBeLessThanOrEqual(
+        MAX_TOOL_RESPONSE_UTF8_BYTES
+      );
+      expect(toolResp.id).toBeNull();
+      if ("result" in toolResp) {
+        const sc = toolResp.result.structuredContent as { code: string };
+        expect(sc.code).toBe("RESPONSE_LIMIT_EXCEEDED");
+      }
+    }
+
+    // Error response (unknown method) with 70,000-byte id
+    const errResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: hugeId,
+      method: "unknown/method"
+    });
+    expect(errResp).not.toBeNull();
+    if (errResp && "error" in errResp) {
+      expect(utf8ByteLength(errResp)).toBeLessThanOrEqual(
+        MAX_TOOL_RESPONSE_UTF8_BYTES
+      );
+      expect(errResp.id).toBeNull();
+      expect(errResp.error.code).toBe(-32601);
+    }
+
+    // Even with a tiny custom maxToolResponseBytes, fallback stays bounded
+    const tinyBudgetServer = new ReadOnlyMcpServer({
+      source: new InMemoryReadOnlyMemoSource({
+        feedItems: [makeItem(TXID_1, "Small payload")]
+      }),
+      maxToolResponseBytes: 128
+    });
+    const tinyResp = await tinyBudgetServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "req-1",
+      method: "tools/call",
+      params: { name: "list_memos", arguments: { limit: 1 } }
+    });
+    expect(tinyResp).not.toBeNull();
+    if (tinyResp) {
+      expect(utf8ByteLength(tinyResp)).toBeLessThanOrEqual(128);
+      expect(tinyResp.id).toBeNull();
+    }
   });
 });

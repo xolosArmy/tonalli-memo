@@ -36,6 +36,10 @@ export interface ReadOnlyMcpServerOptions {
   readonly checkRateLimit?: (tool: ToolName) => boolean;
 }
 
+const PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion";
+const SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo";
+const UNSUPPORTED_PROTOCOL_VERSION_CODE = -32022;
+
 function isToolName(value: unknown): value is ToolName {
   return (
     value === "list_memos" ||
@@ -50,6 +54,10 @@ function isValidRequestId(value: unknown): value is string | number | null {
     typeof value === "string" ||
     (typeof value === "number" && Number.isFinite(value))
   );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export class ReadOnlyMcpServer {
@@ -83,45 +91,41 @@ export class ReadOnlyMcpServer {
     try {
       parsed = JSON.parse(line);
     } catch {
-      return {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id: null,
         error: {
           code: -32700,
           message: "Parse error"
         }
-      };
+      });
     }
 
     return this.handleMessage(parsed);
   }
 
   public async handleMessage(message: unknown): Promise<JsonRpcResponse | null> {
-    if (
-      typeof message !== "object" ||
-      message === null ||
-      Array.isArray(message)
-    ) {
-      return {
+    if (!isPlainObject(message)) {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id: null,
         error: {
           code: -32600,
           message: "Invalid Request"
         }
-      };
+      });
     }
 
     const req = message as Partial<JsonRpcRequest>;
     if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
-      return {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id: isValidRequestId(req.id) ? req.id : null,
         error: {
           code: -32600,
           message: "Invalid Request"
         }
-      };
+      });
     }
 
     // Notifications (no id) are ignored without emitting a response.
@@ -130,35 +134,121 @@ export class ReadOnlyMcpServer {
     }
 
     if (!isValidRequestId(req.id)) {
-      return {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id: null,
         error: {
           code: -32600,
           message: "Invalid Request"
         }
-      };
+      });
     }
 
     const id = req.id;
 
+    // Validate MCP protocol version declared in params._meta before dispatch.
+    const versionError = this.validateProtocolVersion(id, req.params);
+    if (versionError !== null) {
+      return this.enforceBoundedResponse(versionError);
+    }
+
     switch (req.method) {
       case "server/discover":
-        return this.handleServerDiscover(id);
+        return this.enforceBoundedResponse(this.handleServerDiscover(id));
       case "tools/list":
         return this.handleToolsList(id);
       case "tools/call":
         return this.handleToolsCall(id, req.params);
       default:
-        return {
+        return this.enforceBoundedResponse({
           jsonrpc: "2.0",
           id,
           error: {
             code: -32601,
             message: `Method not found: ${req.method}`
           }
-        };
+        });
     }
+  }
+
+  private validateProtocolVersion(
+    id: string | number | null,
+    params: unknown
+  ): JsonRpcResponse | null {
+    if (!isPlainObject(params)) {
+      return null;
+    }
+    const meta = params._meta;
+    if (!isPlainObject(meta)) {
+      return null;
+    }
+    if (!(PROTOCOL_VERSION_META_KEY in meta)) {
+      return null;
+    }
+
+    const requestedVersion = meta[PROTOCOL_VERSION_META_KEY];
+    if (requestedVersion === MCP_PROTOCOL_VERSION) {
+      return null;
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: UNSUPPORTED_PROTOCOL_VERSION_CODE,
+        message: "Unsupported protocol version",
+        data: {
+          requestedVersion:
+            typeof requestedVersion === "string" ||
+            typeof requestedVersion === "number" ||
+            typeof requestedVersion === "boolean" ||
+            requestedVersion === null
+              ? requestedVersion
+              : String(requestedVersion),
+          supportedVersions: [MCP_PROTOCOL_VERSION]
+        }
+      }
+    };
+  }
+
+  private enforceBoundedResponse(response: JsonRpcResponse): JsonRpcResponse {
+    if (guardToolResponseBudget(response, this.maxToolResponseBytes).ok) {
+      return response;
+    }
+
+    if ("error" in response) {
+      // Retry with id: null while preserving code/message/data if bounded.
+      const nullIdWithData: JsonRpcResponse = {
+        jsonrpc: "2.0",
+        id: null,
+        error: response.error
+      };
+      if (guardToolResponseBudget(nullIdWithData, this.maxToolResponseBytes).ok) {
+        return nullIdWithData;
+      }
+
+      // Drop potentially oversized error data and keep concise error with id: null.
+      const nullIdMinimal: JsonRpcResponse = {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: response.error.code,
+          message: response.error.message
+        }
+      };
+      if (guardToolResponseBudget(nullIdMinimal, this.maxToolResponseBytes).ok) {
+        return nullIdMinimal;
+      }
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32603,
+        message: "RESPONSE_LIMIT_EXCEEDED"
+      }
+    };
   }
 
   private handleServerDiscover(id: string | number | null): JsonRpcResponse {
@@ -166,19 +256,21 @@ export class ReadOnlyMcpServer {
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        supportedProtocolVersions: [MCP_PROTOCOL_VERSION],
-        contractVersion: CONTRACT_VERSION,
-        serverInfo: {
-          name: this.serverName,
-          version: this.serverVersion
-        },
+        resultType: "complete",
+        supportedVersions: [MCP_PROTOCOL_VERSION],
         capabilities: {
           tools: {
             listChanged: false
           }
         },
-        toolOrder: [...TOOL_ORDER]
+        _meta: {
+          [SERVER_INFO_META_KEY]: {
+            name: this.serverName,
+            version: this.serverVersion
+          },
+          "tonalli-memo/contractVersion": CONTRACT_VERSION,
+          "tonalli-memo/toolOrder": [...TOOL_ORDER]
+        }
       }
     };
   }
@@ -198,7 +290,7 @@ export class ReadOnlyMcpServer {
 
     const guard = guardCatalog(response, this.maxCatalogBytes);
     if (!guard.ok) {
-      return {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id,
         error: {
@@ -210,7 +302,7 @@ export class ReadOnlyMcpServer {
             limit: guard.error.limit
           }
         }
-      };
+      });
     }
 
     return response;
@@ -241,31 +333,30 @@ export class ReadOnlyMcpServer {
     id: string | number | null,
     params: unknown
   ): Promise<JsonRpcResponse> {
-    if (typeof params !== "object" || params === null || Array.isArray(params)) {
-      return {
+    if (!isPlainObject(params)) {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id,
         error: {
           code: -32602,
           message: "Invalid params: expected object with name and arguments."
         }
-      };
+      });
     }
 
-    const record = params as Record<string, unknown>;
-    const toolName = record.name;
+    const toolName = params.name;
     if (!isToolName(toolName)) {
-      return {
+      return this.enforceBoundedResponse({
         jsonrpc: "2.0",
         id,
         error: {
           code: -32602,
           message: "Unknown or unsupported tool name."
         }
-      };
+      });
     }
 
-    const toolArgs = record.arguments;
+    const toolArgs = params.arguments;
     let output: AnyToolOutput;
     switch (toolName) {
       case "list_memos":
@@ -280,18 +371,26 @@ export class ReadOnlyMcpServer {
     }
 
     const envelope = this.buildToolCallEnvelope(id, output);
-    const budgetCheck = guardToolResponseBudget(
-      envelope,
-      this.maxToolResponseBytes
-    );
-    if (!budgetCheck.ok) {
-      const limitErrorOutput = buildErrorOutput(
-        toolName,
-        "RESPONSE_LIMIT_EXCEEDED"
-      );
-      return this.buildToolCallEnvelope(id, limitErrorOutput);
+    if (guardToolResponseBudget(envelope, this.maxToolResponseBytes).ok) {
+      return envelope;
     }
 
-    return envelope;
+    const limitErrorOutput = buildErrorOutput(
+      toolName,
+      "RESPONSE_LIMIT_EXCEEDED"
+    );
+    const limitEnvelope = this.buildToolCallEnvelope(id, limitErrorOutput);
+    if (guardToolResponseBudget(limitEnvelope, this.maxToolResponseBytes).ok) {
+      return limitEnvelope;
+    }
+
+    // If reflecting the request id causes even the RESPONSE_LIMIT_EXCEEDED
+    // envelope to exceed the budget, normalize id to null so no emitted
+    // JSON-RPC message ever exceeds maxToolResponseBytes.
+    const boundedNullIdEnvelope = this.buildToolCallEnvelope(
+      null,
+      limitErrorOutput
+    );
+    return this.enforceBoundedResponse(boundedNullIdEnvelope);
   }
 }
