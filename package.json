@@ -21,6 +21,7 @@
   "devDependencies": {
     "@tonalli-memo/chronik": "workspace:*",
     "@tonalli-memo/indexer": "workspace:*",
+    "@tonalli-memo/mcp": "workspace:*",
     "@xolosarmy/tonalli-memo-protocol": "workspace:*",
     "@tonalli-memo/registry": "workspace:*",
     "@tonalli-memo/verification": "workspace:*",

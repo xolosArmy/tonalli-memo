@@ -17,6 +17,9 @@ importers:
       '@tonalli-memo/indexer':
         specifier: workspace:*
         version: link:apps/indexer
+      '@tonalli-memo/mcp':
+        specifier: workspace:*
+        version: link:packages/mcp
       '@tonalli-memo/registry':
         specifier: workspace:*
         version: link:packages/registry
@@ -121,6 +124,12 @@ importers:
       ecash-lib:
         specifier: ^4.13.0
         version: 4.13.0
+
+  packages/mcp:
+    dependencies:
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
 
   packages/protocol: {}
 
