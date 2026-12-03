@@ -4,5 +4,7 @@ export * from "./schema.js";
 export * from "./guards.js";
 export * from "./domain.js";
 export * from "./fixtures.js";
+export * from "./indexer-source.js";
 export * from "./server.js";
 export * from "./stdio.js";
+export * from "./http.js";

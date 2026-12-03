@@ -18,7 +18,8 @@
     "build": "tsc -b",
     "typecheck": "tsc -p tsconfig.test.json --pretty false --noEmit",
     "test": "vitest run",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "start:http": "node ./dist/http-cli.js"
   },
   "dependencies": {
     "ajv": "8.20.0"
