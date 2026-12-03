@@ -374,7 +374,7 @@ function mapFeedItemDto(raw: unknown): MemoListItem | null {
 
 type FetchJsonResult =
   | { readonly kind: "OK"; readonly status: number; readonly body: unknown }
-  | { readonly kind: "MALFORMED" }
+  | { readonly kind: "MALFORMED"; readonly status: number }
   | { readonly kind: "UNAVAILABLE" };
 
 /**
@@ -442,6 +442,11 @@ export class IndexerHttpReadOnlyMemoSource implements ReadOnlyMemoSource {
       return { status: "UNAVAILABLE" };
     }
     if (res.kind === "MALFORMED") {
+      // Non-JSON 404 (e.g. reverse-proxy/broken route HTML) must fail closed
+      // as UNAVAILABLE rather than asserting index absence or INTERNAL_ERROR.
+      if (res.status === 404) {
+        return { status: "UNAVAILABLE" };
+      }
       return { status: "MALFORMED" };
     }
     if (res.status >= 500 || res.status === 429) {
@@ -506,6 +511,11 @@ export class IndexerHttpReadOnlyMemoSource implements ReadOnlyMemoSource {
       return { status: "UNAVAILABLE" };
     }
     if (res.kind === "MALFORMED") {
+      // Non-JSON 404 (e.g. reverse-proxy/broken route HTML) must fail closed
+      // as UNAVAILABLE rather than asserting index absence or INTERNAL_ERROR.
+      if (res.status === 404) {
+        return { status: "UNAVAILABLE" };
+      }
       return { status: "MALFORMED" };
     }
 
@@ -577,13 +587,25 @@ export class IndexerHttpReadOnlyMemoSource implements ReadOnlyMemoSource {
       return { kind: "UNAVAILABLE" };
     }
 
+    // Classify upstream transient/overload HTTP statuses before parsing JSON,
+    // because reverse proxies and gateways frequently return HTML, plain text,
+    // or empty bodies on 429/5xx responses.
+    if (response.status >= 500 || response.status === 429) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore stream cancellation errors on already-failed responses.
+      }
+      return { kind: "UNAVAILABLE" };
+    }
+
     let rawText: string;
     try {
       const reader = response.body?.getReader();
       if (!reader) {
         rawText = await response.text();
         if (Buffer.byteLength(rawText, "utf8") > this.maxResponseBytes) {
-          return { kind: "MALFORMED" };
+          return { kind: "MALFORMED", status: response.status };
         }
       } else {
         const chunks: Uint8Array[] = [];
@@ -596,7 +618,7 @@ export class IndexerHttpReadOnlyMemoSource implements ReadOnlyMemoSource {
           totalBytes += value.byteLength;
           if (totalBytes > this.maxResponseBytes) {
             await reader.cancel();
-            return { kind: "MALFORMED" };
+            return { kind: "MALFORMED", status: response.status };
           }
           chunks.push(value);
         }
@@ -610,7 +632,7 @@ export class IndexerHttpReadOnlyMemoSource implements ReadOnlyMemoSource {
       const body: unknown = JSON.parse(rawText);
       return { kind: "OK", status: response.status, body };
     } catch {
-      return { kind: "MALFORMED" };
+      return { kind: "MALFORMED", status: response.status };
     }
   }
 }

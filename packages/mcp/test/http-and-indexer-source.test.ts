@@ -762,6 +762,175 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     );
   });
 
+  it("classifies upstream 503/429 HTML, plain-text, and empty responses as INDEXER_UNAVAILABLE before JSON.parse (P2)", async () => {
+    const scenarios: Array<{
+      readonly label: string;
+      readonly status: number;
+      readonly contentType: string;
+      readonly body: string;
+    }> = [
+      {
+        label: "503 HTML",
+        status: 503,
+        contentType: "text/html; charset=utf-8",
+        body: "<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>"
+      },
+      {
+        label: "429 plain text",
+        status: 429,
+        contentType: "text/plain",
+        body: "Too Many Requests"
+      },
+      {
+        label: "503 empty body",
+        status: 503,
+        contentType: "text/plain",
+        body: ""
+      }
+    ];
+
+    for (const scenario of scenarios) {
+      // 1. /api/v1/ready is healthy, but /api/v1/feed and /api/v1/tx/:txid fail with non-JSON 503/429
+      const { mcp } = await setupStack((req, res) => {
+        const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (pathname === "/api/v1/ready") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ready",
+              service: "tonalli-memo-indexer",
+              daemon: null
+            })
+          );
+          return;
+        }
+        res.writeHead(scenario.status, { "content-type": scenario.contentType });
+        res.end(scenario.body);
+      });
+
+      const feedRes = await postMcp(mcp.url, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_memos", arguments: { limit: 5 } }
+      });
+      const feedSc = (feedRes.json.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(feedSc.outcome, `${scenario.label} list_memos`).toBe("unavailable");
+      expect(feedSc.code, `${scenario.label} list_memos`).toBe("INDEXER_UNAVAILABLE");
+      expect(feedSc.observationClass, `${scenario.label} list_memos`).toBe(
+        "SOURCE_UNAVAILABLE"
+      );
+
+      const txRes = await postMcp(mcp.url, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_memo_by_txid", arguments: { txid: TXID_1 } }
+      });
+      const txSc = (txRes.json.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(txSc.outcome, `${scenario.label} get_memo_by_txid`).toBe("unavailable");
+      expect(txSc.code, `${scenario.label} get_memo_by_txid`).toBe(
+        "INDEXER_UNAVAILABLE"
+      );
+      expect(txSc.observationClass, `${scenario.label} get_memo_by_txid`).toBe(
+        "SOURCE_UNAVAILABLE"
+      );
+
+      const verifyRes = await postMcp(mcp.url, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "verify_memo_identity",
+          arguments: { txid: TXID_1, expectedProfileCode: "xa" }
+        }
+      });
+      const verifySc = (
+        verifyRes.json.result as { structuredContent: Record<string, unknown> }
+      ).structuredContent;
+      expect(verifySc.outcome, `${scenario.label} verify_memo_identity`).toBe(
+        "unavailable"
+      );
+      expect(verifySc.code, `${scenario.label} verify_memo_identity`).toBe(
+        "INDEXER_UNAVAILABLE"
+      );
+      expect(
+        verifySc.observationClass,
+        `${scenario.label} verify_memo_identity`
+      ).toBe("SOURCE_UNAVAILABLE");
+    }
+
+    // 2. /api/v1/ready returning 503 HTML and 503 empty body -> INDEXER_UNAVAILABLE
+    for (const readyBody of ["<html>503</html>", ""]) {
+      const { mcp } = await setupStack((req, res) => {
+        void req.url;
+        res.writeHead(503, { "content-type": "text/html" });
+        res.end(readyBody);
+      });
+      const res = await postMcp(mcp.url, {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "list_memos", arguments: { limit: 5 } }
+      });
+      const sc = (res.json.result as { structuredContent: Record<string, unknown> })
+        .structuredContent;
+      expect(sc.outcome).toBe("unavailable");
+      expect(sc.code).toBe("INDEXER_UNAVAILABLE");
+      expect(sc.observationClass).toBe("SOURCE_UNAVAILABLE");
+    }
+
+    // 3. Generic 404 HTML on /api/v1/tx/:txid must NOT assert MEMO_NOT_FOUND,
+    // and 200 OK with invalid JSON must still return INTERNAL_ERROR
+    const { mcp: edgeMcp } = await setupStack((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === "/api/v1/ready") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ready",
+            service: "tonalli-memo-indexer",
+            daemon: null
+          })
+        );
+        return;
+      }
+      if (pathname === `/api/v1/tx/${TXID_1}`) {
+        res.writeHead(404, { "content-type": "text/html" });
+        res.end("<html>404 Not Found</html>");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{truncated-json");
+    });
+
+    const html404 = await postMcp(edgeMcp.url, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "get_memo_by_txid", arguments: { txid: TXID_1 } }
+    });
+    const html404Sc = (
+      html404.json.result as { structuredContent: Record<string, unknown> }
+    ).structuredContent;
+    expect(html404Sc.outcome).toBe("unavailable");
+    expect(html404Sc.code).toBe("INDEXER_UNAVAILABLE");
+
+    const invalid200 = await postMcp(edgeMcp.url, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "get_memo_by_txid", arguments: { txid: TXID_2 } }
+    });
+    const invalid200Sc = (
+      invalid200.json.result as { structuredContent: Record<string, unknown> }
+    ).structuredContent;
+    expect(invalid200Sc.outcome).toBe("error");
+    expect(invalid200Sc.code).toBe("INTERNAL_ERROR");
+  });
+
   it("parses environment configuration safely and rejects missing base URL", () => {
     expect(() => loadMcpHttpConfigFromEnv({})).toThrow(/TONALLI_MCP_INDEXER_BASE_URL/);
 
