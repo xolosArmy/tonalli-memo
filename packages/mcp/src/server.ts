@@ -191,6 +191,21 @@ export class ReadOnlyMcpServer {
       return null;
     }
 
+    let safeRequestedVersion: string | number | boolean | null;
+    if (typeof requestedVersion === "string") {
+      safeRequestedVersion = requestedVersion;
+    } else if (typeof requestedVersion === "number") {
+      safeRequestedVersion = Number.isFinite(requestedVersion)
+        ? requestedVersion
+        : null;
+    } else if (typeof requestedVersion === "boolean" || requestedVersion === null) {
+      safeRequestedVersion = requestedVersion;
+    } else if (Array.isArray(requestedVersion)) {
+      safeRequestedVersion = "[array]";
+    } else {
+      safeRequestedVersion = "[non-scalar]";
+    }
+
     return {
       jsonrpc: "2.0",
       id,
@@ -198,13 +213,7 @@ export class ReadOnlyMcpServer {
         code: UNSUPPORTED_PROTOCOL_VERSION_CODE,
         message: "Unsupported protocol version",
         data: {
-          requestedVersion:
-            typeof requestedVersion === "string" ||
-            typeof requestedVersion === "number" ||
-            typeof requestedVersion === "boolean" ||
-            requestedVersion === null
-              ? requestedVersion
-              : String(requestedVersion),
+          requestedVersion: safeRequestedVersion,
           supportedVersions: [MCP_PROTOCOL_VERSION]
         }
       }

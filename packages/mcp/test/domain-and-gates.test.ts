@@ -473,6 +473,50 @@ describe("ReadOnlyMemoService domain & security gates (G-02..G-12)", () => {
     }
   });
 
+  it("fails closed with INTERNAL_ERROR when verify_memo_identity encounters invalid protocol/version/eventType (P2)", async () => {
+    const baseRecord = makeSourceRecord(TXID_1, true, "VERIFIED");
+    const invalidCombos: Array<{
+      protocol: unknown;
+      protocolVersion: unknown;
+      eventType: unknown;
+    }> = [
+      { protocol: "TM1", protocolVersion: 2, eventType: "POST" },
+      { protocol: "TM0", protocolVersion: 0, eventType: "POST" },
+      { protocol: "TM0", protocolVersion: 0, eventType: "l" },
+      { protocol: "TM1", protocolVersion: null, eventType: "POST" },
+      { protocol: "TM1", protocolVersion: 1, eventType: null }
+    ];
+
+    for (const combo of invalidCombos) {
+      const corruptedRecord: SourceMemoRecord = {
+        transaction: baseRecord.transaction,
+        verification: {
+          ...baseRecord.verification!,
+          protocol: combo.protocol as "TM0" | "TM1",
+          protocolVersion: combo.protocolVersion as 0 | 1 | null,
+          eventType: combo.eventType as "p" | "s" | "POST" | null
+        }
+      };
+
+      const service = new ReadOnlyMemoService({
+        source: new InMemoryReadOnlyMemoSource({
+          registry: FIXTURE_REGISTRY,
+          recordsByTxid: new Map([[TXID_1, corruptedRecord]])
+        })
+      });
+
+      const res = await service.verifyMemoIdentity({
+        txid: TXID_1,
+        expectedAlias: "xolosarmy.xec",
+        expectedAddress: AUTH_ADDR_XA
+      });
+      expect(res.outcome).toBe("error");
+      if (res.outcome === "error") {
+        expect(res.code).toBe("INTERNAL_ERROR");
+      }
+    }
+  });
+
   it("enforces RATE_LIMIT_EXCEEDED when rate limiter denies request", async () => {
     const service = new ReadOnlyMemoService({
       source: new InMemoryReadOnlyMemoSource(),

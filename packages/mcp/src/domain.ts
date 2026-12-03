@@ -88,6 +88,45 @@ export function buildUnavailableOutput<
   };
 }
 
+function isAdmittedProtocolIdentity(record: {
+  readonly protocol: unknown;
+  readonly protocolVersion: unknown;
+  readonly eventType: unknown;
+}): boolean {
+  if (record.protocol === "TM0") {
+    return (
+      record.protocolVersion === 0 &&
+      (record.eventType === "p" || record.eventType === "s")
+    );
+  }
+  if (record.protocol === "TM1") {
+    return record.protocolVersion === 1 && record.eventType === "POST";
+  }
+  return false;
+}
+
+function isStoredIdentityValid(record: {
+  readonly protocol: unknown;
+  readonly protocolVersion: unknown;
+  readonly eventType: unknown;
+}): boolean {
+  if (record.protocol === "TM0") {
+    return (
+      (record.protocolVersion === null || record.protocolVersion === 0) &&
+      (record.eventType === null ||
+        record.eventType === "p" ||
+        record.eventType === "s")
+    );
+  }
+  if (record.protocol === "TM1") {
+    return (
+      (record.protocolVersion === null || record.protocolVersion === 1) &&
+      (record.eventType === null || record.eventType === "POST")
+    );
+  }
+  return false;
+}
+
 function buildRegistryProvenance(snapshot: RegistrySnapshot): RegistryProvenance {
   if (snapshot.authorizedAddressSet === "OTHER_DOCUMENTED") {
     if (!snapshot.documentedRegistry) {
@@ -481,6 +520,16 @@ export class ReadOnlyMemoService {
     }
 
     const { verification } = sourceResult.record;
+    if (verification !== null) {
+      const protocolIdentityValid =
+        verification.status === "VERIFIED"
+          ? isAdmittedProtocolIdentity(verification)
+          : isStoredIdentityValid(verification);
+      if (!protocolIdentityValid) {
+        return buildErrorOutput("verify_memo_identity", "INTERNAL_ERROR");
+      }
+    }
+
     const aliasSource =
       input.expectedAlias !== undefined ? "STATIC_REGISTRY_V0" : "NOT_CONSULTED";
 

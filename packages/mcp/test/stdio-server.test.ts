@@ -265,6 +265,59 @@ describe("ReadOnlyMcpServer & StdioMcpTransport (offline end-to-end)", () => {
         expect(errResp.error.data?.requestedVersion).toBe(badVersion);
       }
     }
+
+    // Non-scalar values including { toString: null } and null-prototype objects must not throw
+    const nullProtoObj = Object.create(null) as Record<string, unknown>;
+    nullProtoObj.version = "2026-07-28";
+
+    for (const nonScalar of [
+      { toString: null },
+      nullProtoObj,
+      ["2026-07-28"],
+      { nested: true }
+    ]) {
+      const errResp = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: {
+          name: "list_memos",
+          arguments: { limit: 5 },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": nonScalar
+          }
+        }
+      });
+      expect(errResp && "error" in errResp).toBe(true);
+      if (errResp && "error" in errResp) {
+        expect(errResp.error.code).toBe(-32022);
+        expect(errResp.error.data?.supportedVersions).toEqual([
+          MCP_PROTOCOL_VERSION
+        ]);
+        expect(utf8ByteLength(errResp)).toBeLessThanOrEqual(
+          MAX_TOOL_RESPONSE_UTF8_BYTES
+        );
+      }
+    }
+
+    // Oversized incompatible protocolVersion string still stays within 65536-byte UTF-8 budget
+    const hugeVersionResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 23,
+      method: "tools/list",
+      params: {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "v".repeat(70000)
+        }
+      }
+    });
+    expect(hugeVersionResp && "error" in hugeVersionResp).toBe(true);
+    if (hugeVersionResp && "error" in hugeVersionResp) {
+      expect(hugeVersionResp.error.code).toBe(-32022);
+      expect(utf8ByteLength(hugeVersionResp)).toBeLessThanOrEqual(
+        MAX_TOOL_RESPONSE_UTF8_BYTES
+      );
+    }
   });
 
   it("never emits a JSON-RPC message exceeding 65536 UTF-8 bytes even with huge request ids", async () => {
