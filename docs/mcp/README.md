@@ -18,7 +18,7 @@ Read-only Model Context Protocol (`2026-07-28`) server package and normative JSO
   - Does not modify TM1 Core Protocol v1.0 binary format, does not interpret RFC-0001 / Memo 2.0 (`0x02`), and rejects derived social fields (`like`, `likes`, `likeCount`, `reply`, `replies`, `replyCount`, `tip`, `tips`, `tipAmount`, `socialAction`, `isReply`, `isLike`, `isTip`) and secret keys.
 - **Decoupled Transports:** `ReadOnlyMemoService` (domain) and `ReadOnlyMcpServer` (MCP `2026-07-28` JSON-RPC 2.0 handler) are shared across:
   - **Local `stdio` transport:** `StdioMcpTransport` (newline-delimited JSON-RPC 2.0).
-  - **Stateless Streamable HTTP transport (`POST /mcp`):** `createMcpHttpRequestListener` / `startMcpHttpServer` (rejects non-POST with `405`, enforces `Content-Type: application/json`, body size ceiling, optional `Origin` allowlist, MCP `2026-07-28` header validation `-32020` / `-32022`, ignores `Mcp-Session-Id` and `Last-Event-ID`).
+  - **Stateless Streamable HTTP transport (`POST /mcp`):** `createMcpHttpRequestListener` / `startMcpHttpServer` (rejects non-POST with `405`, enforces `Content-Type: application/json`, body size ceiling, secure-by-default `Origin` protection against DNS rebinding, mandatory MCP `2026-07-28` headers `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` on `tools/call` with `-32020`/`-32022`, HTTP `404` for unknown RPC methods `-32601`, and ignores `Mcp-Session-Id` and `Last-Event-ID`).
 
 ## Real Indexer Read-Only Adapter (`IndexerHttpReadOnlyMemoSource`)
 
@@ -41,7 +41,7 @@ Never calls `POST /api/v1/index-requests`, `POST /api/v1/admin/index`, or reads 
 | `TONALLI_MCP_PATH` | No | `/mcp` | Single MCP endpoint pathname. |
 | `TONALLI_MCP_INDEXER_TIMEOUT_MS` | No | `5000` | Upstream indexer HTTP timeout in ms (`100..60000`). |
 | `TONALLI_MCP_MAX_BODY_BYTES` | No | `65536` | Max incoming JSON-RPC request body size in UTF-8 bytes. |
-| `TONALLI_MCP_ALLOWED_ORIGINS` | No | *(empty)* | Optional comma-separated exact `Origin` allowlist. |
+| `TONALLI_MCP_ALLOWED_ORIGINS` | No | *(empty — reject all `Origin` headers)* | Comma-separated exact `Origin` allowlist. Requests without an `Origin` header (CLI/server clients) are allowed; any request with an `Origin` header not listed here is rejected with HTTP `403`. |
 
 ### Local Launch
 
@@ -66,6 +66,7 @@ pnpm --filter @tonalli-memo/mcp start:http
    curl -sS -X POST http://127.0.0.1:3100/mcp \
      -H 'Content-Type: application/json' \
      -H 'MCP-Protocol-Version: 2026-07-28' \
+     -H 'Mcp-Method: server/discover' \
      -d '{"jsonrpc":"2.0","id":1,"method":"server/discover"}'
    ```
 

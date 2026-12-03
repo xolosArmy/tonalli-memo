@@ -41,6 +41,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type StrictHeaderResult =
+  | { readonly kind: "ok"; readonly value: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "invalid" };
+
+function readStrictSingleHeader(
+  req: IncomingMessage,
+  name: string
+): StrictHeaderResult {
+  const raw = req.headers[name.toLowerCase()];
+  if (raw === undefined) {
+    return { kind: "missing" };
+  }
+  if (Array.isArray(raw)) {
+    return { kind: "invalid" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.includes(",")) {
+    return { kind: "invalid" };
+  }
+  return { kind: "ok", value: trimmed };
+}
+
 function getSingleHeader(
   req: IncomingMessage,
   name: string
@@ -173,51 +196,74 @@ function validateMcpHeadersAgainstBody(
   const reqId =
     isPlainObject(body) && isValidRequestId(body.id) ? body.id : null;
 
-  const headerProtocolVersion = getSingleHeader(req, "mcp-protocol-version");
-  const headerMethod = getSingleHeader(req, "mcp-method");
-  const headerName = getSingleHeader(req, "mcp-name");
-
-  if (headerProtocolVersion !== undefined) {
-    if (
-      isPlainObject(body) &&
-      isPlainObject(body.params) &&
-      isPlainObject(body.params._meta) &&
-      PROTOCOL_VERSION_META_KEY in body.params._meta
-    ) {
-      const bodyVersion = body.params._meta[PROTOCOL_VERSION_META_KEY];
-      if (bodyVersion !== headerProtocolVersion) {
-        return {
-          jsonrpc: "2.0",
-          id: reqId,
-          error: {
-            code: HEADER_MISMATCH_CODE,
-            message: "HeaderMismatch: MCP-Protocol-Version does not match body metadata."
-          }
-        };
+  const headerProtocolVersion = readStrictSingleHeader(
+    req,
+    "mcp-protocol-version"
+  );
+  if (headerProtocolVersion.kind !== "ok") {
+    return {
+      jsonrpc: "2.0",
+      id: reqId,
+      error: {
+        code: HEADER_MISMATCH_CODE,
+        message:
+          "HeaderMismatch: MCP-Protocol-Version header is required and must be a single non-empty value."
       }
-    }
+    };
+  }
 
-    if (headerProtocolVersion !== MCP_PROTOCOL_VERSION) {
+  if (
+    isPlainObject(body) &&
+    isPlainObject(body.params) &&
+    isPlainObject(body.params._meta) &&
+    PROTOCOL_VERSION_META_KEY in body.params._meta
+  ) {
+    const bodyVersion = body.params._meta[PROTOCOL_VERSION_META_KEY];
+    if (bodyVersion !== headerProtocolVersion.value) {
       return {
         jsonrpc: "2.0",
         id: reqId,
         error: {
-          code: UNSUPPORTED_PROTOCOL_VERSION_CODE,
-          message: "Unsupported protocol version",
-          data: {
-            requestedVersion: headerProtocolVersion,
-            supportedVersions: [MCP_PROTOCOL_VERSION]
-          }
+          code: HEADER_MISMATCH_CODE,
+          message:
+            "HeaderMismatch: MCP-Protocol-Version does not match body metadata."
         }
       };
     }
   }
 
+  if (headerProtocolVersion.value !== MCP_PROTOCOL_VERSION) {
+    return {
+      jsonrpc: "2.0",
+      id: reqId,
+      error: {
+        code: UNSUPPORTED_PROTOCOL_VERSION_CODE,
+        message: "Unsupported protocol version",
+        data: {
+          requestedVersion: headerProtocolVersion.value,
+          supportedVersions: [MCP_PROTOCOL_VERSION]
+        }
+      }
+    };
+  }
+
+  const headerMethod = readStrictSingleHeader(req, "mcp-method");
+  if (headerMethod.kind !== "ok") {
+    return {
+      jsonrpc: "2.0",
+      id: reqId,
+      error: {
+        code: HEADER_MISMATCH_CODE,
+        message:
+          "HeaderMismatch: Mcp-Method header is required and must be a single non-empty value."
+      }
+    };
+  }
+
   if (
-    headerMethod !== undefined &&
     isPlainObject(body) &&
     typeof body.method === "string" &&
-    headerMethod !== body.method
+    headerMethod.value !== body.method
   ) {
     return {
       jsonrpc: "2.0",
@@ -229,20 +275,46 @@ function validateMcpHeadersAgainstBody(
     };
   }
 
-  if (
-    headerName !== undefined &&
-    isPlainObject(body) &&
-    body.method === "tools/call" &&
-    isPlainObject(body.params) &&
-    typeof body.params.name === "string" &&
-    headerName !== body.params.name
-  ) {
+  const isToolsCall =
+    headerMethod.value === "tools/call" ||
+    (isPlainObject(body) && body.method === "tools/call");
+
+  const headerName = readStrictSingleHeader(req, "mcp-name");
+  if (isToolsCall) {
+    if (headerName.kind !== "ok") {
+      return {
+        jsonrpc: "2.0",
+        id: reqId,
+        error: {
+          code: HEADER_MISMATCH_CODE,
+          message:
+            "HeaderMismatch: Mcp-Name header is required for tools/call and must be a single non-empty value."
+        }
+      };
+    }
+
+    if (
+      isPlainObject(body) &&
+      isPlainObject(body.params) &&
+      typeof body.params.name === "string" &&
+      headerName.value !== body.params.name
+    ) {
+      return {
+        jsonrpc: "2.0",
+        id: reqId,
+        error: {
+          code: HEADER_MISMATCH_CODE,
+          message: "HeaderMismatch: Mcp-Name does not match body tool name."
+        }
+      };
+    }
+  } else if (headerName.kind === "invalid") {
     return {
       jsonrpc: "2.0",
       id: reqId,
       error: {
         code: HEADER_MISMATCH_CODE,
-        message: "HeaderMismatch: Mcp-Name does not match body tool name."
+        message: "HeaderMismatch: Invalid Mcp-Name header."
       }
     };
   }
@@ -264,10 +336,7 @@ export function createMcpHttpRequestListener(
     options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
   const maxResponseBytes =
     options.maxResponseBytes ?? MAX_TOOL_RESPONSE_UTF8_BYTES;
-  const allowedOrigins =
-    options.allowedOrigins && options.allowedOrigins.length > 0
-      ? new Set(options.allowedOrigins)
-      : null;
+  const allowedOrigins = new Set(options.allowedOrigins ?? []);
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let pathname: string;
@@ -316,9 +385,16 @@ export function createMcpHttpRequestListener(
       return;
     }
 
-    if (allowedOrigins !== null) {
-      const origin = getSingleHeader(req, "origin");
-      if (origin !== undefined && !allowedOrigins.has(origin)) {
+    // Secure-by-default Origin policy (DNS rebinding protection):
+    // requests without an Origin header (CLI/server clients) are allowed,
+    // while any request carrying an Origin header must match an explicitly
+    // configured allowed origin.
+    const originHeader = req.headers.origin;
+    if (originHeader !== undefined) {
+      const origin = Array.isArray(originHeader)
+        ? ""
+        : originHeader.trim();
+      if (origin.length === 0 || !allowedOrigins.has(origin)) {
         writeBoundedJsonRpc(
           res,
           403,
@@ -428,7 +504,9 @@ export function createMcpHttpRequestListener(
       return;
     }
 
-    writeBoundedJsonRpc(res, 200, response, maxResponseBytes);
+    const httpStatus =
+      "error" in response && response.error.code === -32601 ? 404 : 200;
+    writeBoundedJsonRpc(res, httpStatus, response, maxResponseBytes);
   };
 }
 

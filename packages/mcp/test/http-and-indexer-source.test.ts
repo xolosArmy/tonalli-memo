@@ -128,7 +128,7 @@ async function startMockIndexer(
   };
 }
 
-async function postMcp(
+async function postRawMcp(
   url: string,
   body: unknown,
   headers: Record<string, string> = {}
@@ -144,6 +144,34 @@ async function postMcp(
   const raw = await res.text();
   const json = raw.length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : {};
   return { status: res.status, json, raw };
+}
+
+async function postMcp(
+  url: string,
+  body: unknown,
+  headers: Record<string, string> = {}
+): Promise<{ status: number; json: Record<string, unknown>; raw: string }> {
+  const autoHeaders: Record<string, string> = {
+    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION
+  };
+  if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+    const rec = body as Record<string, unknown>;
+    if (typeof rec.method === "string") {
+      autoHeaders["Mcp-Method"] = rec.method;
+      if (
+        rec.method === "tools/call" &&
+        typeof rec.params === "object" &&
+        rec.params !== null &&
+        !Array.isArray(rec.params)
+      ) {
+        const name = (rec.params as Record<string, unknown>).name;
+        if (typeof name === "string") {
+          autoHeaders["Mcp-Name"] = name;
+        }
+      }
+    }
+  }
+  return postRawMcp(url, body, { ...autoHeaders, ...headers });
 }
 
 describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offline)", () => {
@@ -556,6 +584,14 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     });
     expect(ctRes.status).toBe(415);
 
+    // Allowed Origin in explicit allowlist -> 200
+    const allowedOriginRes = await postMcp(
+      mcp.url,
+      { jsonrpc: "2.0", id: 100, method: "server/discover" },
+      { origin: "https://chatgpt.com" }
+    );
+    expect(allowedOriginRes.status).toBe(200);
+
     // Disallowed Origin -> 403
     const originRes = await postMcp(
       mcp.url,
@@ -573,6 +609,62 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     expect(bigBody.status).toBe(413);
     expect(utf8ByteLength(bigBody.raw)).toBeLessThanOrEqual(MAX_TOOL_RESPONSE_UTF8_BYTES);
 
+    // Missing mandatory MCP headers -> 400 with -32020
+    const noHeaders = await postRawMcp(mcp.url, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "server/discover"
+    });
+    expect(noHeaders.status).toBe(400);
+    expect((noHeaders.json.error as { code: number }).code).toBe(-32020);
+
+    const missingMethodHeader = await postRawMcp(
+      mcp.url,
+      { jsonrpc: "2.0", id: 11, method: "server/discover" },
+      { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION }
+    );
+    expect(missingMethodHeader.status).toBe(400);
+    expect((missingMethodHeader.json.error as { code: number }).code).toBe(-32020);
+
+    const missingNameHeader = await postRawMcp(
+      mcp.url,
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "list_memos", arguments: { limit: 1 } }
+      },
+      {
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/call"
+      }
+    );
+    expect(missingNameHeader.status).toBe(400);
+    expect((missingNameHeader.json.error as { code: number }).code).toBe(-32020);
+
+    // Empty / duplicate (comma-joined) headers -> 400 with -32020
+    const dupHeader = await postRawMcp(
+      mcp.url,
+      { jsonrpc: "2.0", id: 13, method: "server/discover" },
+      {
+        "MCP-Protocol-Version": `${MCP_PROTOCOL_VERSION}, 2025-11-25`,
+        "Mcp-Method": "server/discover"
+      }
+    );
+    expect(dupHeader.status).toBe(400);
+    expect((dupHeader.json.error as { code: number }).code).toBe(-32020);
+
+    const emptyMethodHeader = await postRawMcp(
+      mcp.url,
+      { jsonrpc: "2.0", id: 14, method: "server/discover" },
+      {
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "   "
+      }
+    );
+    expect(emptyMethodHeader.status).toBe(400);
+    expect((emptyMethodHeader.json.error as { code: number }).code).toBe(-32020);
+
     // Header mismatch -> 400 with -32020
     const mismatch = await postMcp(
       mcp.url,
@@ -581,6 +673,20 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     );
     expect(mismatch.status).toBe(400);
     expect((mismatch.json.error as { code: number }).code).toBe(-32020);
+
+    // Mcp-Name mismatch on tools/call -> 400 with -32020
+    const nameMismatch = await postMcp(
+      mcp.url,
+      {
+        jsonrpc: "2.0",
+        id: 15,
+        method: "tools/call",
+        params: { name: "list_memos", arguments: { limit: 1 } }
+      },
+      { "Mcp-Name": "get_memo_by_txid" }
+    );
+    expect(nameMismatch.status).toBe(400);
+    expect((nameMismatch.json.error as { code: number }).code).toBe(-32020);
 
     // Unsupported version in header -> 400 with -32022
     const badHeaderVer = await postMcp(
@@ -591,7 +697,7 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     expect(badHeaderVer.status).toBe(400);
     expect((badHeaderVer.json.error as { code: number }).code).toBe(-32022);
 
-    // Non-scalar protocolVersion { toString: null } in body -> -32022 without crashing
+    // Non-scalar protocolVersion { toString: null } in body -> 400 with -32020 without crashing
     const nonScalar = await postMcp(mcp.url, {
       jsonrpc: "2.0",
       id: 4,
@@ -600,8 +706,20 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
         _meta: { "io.modelcontextprotocol/protocolVersion": { toString: null } }
       }
     });
-    expect(nonScalar.status).toBe(200);
-    expect((nonScalar.json.error as { code: number }).code).toBe(-32022);
+    expect(nonScalar.status).toBe(400);
+    expect((nonScalar.json.error as { code: number }).code).toBe(-32020);
+
+    // Unknown RPC method with coherent headers -> HTTP 404 with JSON-RPC -32601
+    const unknownMethod = await postMcp(mcp.url, {
+      jsonrpc: "2.0",
+      id: 16,
+      method: "wallet/sign"
+    });
+    expect(unknownMethod.status).toBe(404);
+    expect((unknownMethod.json.error as { code: number }).code).toBe(-32601);
+    expect(utf8ByteLength(unknownMethod.raw)).toBeLessThanOrEqual(
+      MAX_TOOL_RESPONSE_UTF8_BYTES
+    );
 
     // Oversized tool response (> 65536 UTF-8 bytes) -> RESPONSE_LIMIT_EXCEEDED <= 65536 bytes
     const hugeResp = await postMcp(mcp.url, {
@@ -615,6 +733,33 @@ describe("IndexerHttpReadOnlyMemoSource + Streamable HTTP POST /mcp (100% offlin
     expect(
       (hugeResp.json.result as { structuredContent: { code: string } }).structuredContent.code
     ).toBe("RESPONSE_LIMIT_EXCEEDED");
+  });
+
+  it("rejects untrusted Origin by default when allowedOrigins is not configured, while allowing requests without Origin", async () => {
+    const { mcp } = await setupStack((req, res) => {
+      void req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready", service: "tonalli-memo-indexer", daemon: null }));
+    });
+
+    // No Origin header (CLI/server client) -> 200
+    const noOrigin = await postMcp(mcp.url, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "server/discover"
+    });
+    expect(noOrigin.status).toBe(200);
+
+    // Untrusted Origin header without explicit allowlist -> 403
+    const evilOrigin = await postMcp(
+      mcp.url,
+      { jsonrpc: "2.0", id: 2, method: "server/discover" },
+      { origin: "https://evil.example" }
+    );
+    expect(evilOrigin.status).toBe(403);
+    expect(utf8ByteLength(evilOrigin.raw)).toBeLessThanOrEqual(
+      MAX_TOOL_RESPONSE_UTF8_BYTES
+    );
   });
 
   it("parses environment configuration safely and rejects missing base URL", () => {
