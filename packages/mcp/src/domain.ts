@@ -255,6 +255,9 @@ export class ReadOnlyMemoService {
     if (sourceResult.status === "UNAVAILABLE") {
       return buildUnavailableOutput("list_memos", "INDEXER_UNAVAILABLE");
     }
+    if (sourceResult.status === "MALFORMED") {
+      return buildErrorOutput("list_memos", "INTERNAL_ERROR");
+    }
     if (sourceResult.status === "INVALID_CURSOR") {
       return buildErrorOutput("list_memos", "INVALID_CURSOR");
     }
@@ -369,6 +372,9 @@ export class ReadOnlyMemoService {
 
     if (sourceResult.status === "UNAVAILABLE") {
       return buildUnavailableOutput("get_memo_by_txid", "INDEXER_UNAVAILABLE");
+    }
+    if (sourceResult.status === "MALFORMED") {
+      return buildErrorOutput("get_memo_by_txid", "INTERNAL_ERROR");
     }
     if (sourceResult.status === "ABSENT") {
       return buildErrorOutput("get_memo_by_txid", "MEMO_NOT_FOUND");
@@ -498,6 +504,9 @@ export class ReadOnlyMemoService {
         "verify_memo_identity",
         "INDEXER_UNAVAILABLE"
       );
+    }
+    if (sourceResult.status === "MALFORMED") {
+      return buildErrorOutput("verify_memo_identity", "INTERNAL_ERROR");
     }
     if (sourceResult.status === "ABSENT") {
       return buildErrorOutput("verify_memo_identity", "MEMO_NOT_FOUND");

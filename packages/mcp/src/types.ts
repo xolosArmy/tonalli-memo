@@ -500,6 +500,9 @@ export type SourceListResult =
       readonly status: "INVALID_CURSOR";
     }
   | {
+      readonly status: "MALFORMED";
+    }
+  | {
       readonly status: "UNAVAILABLE";
     };
 
@@ -510,6 +513,9 @@ export type SourceGetByTxidResult =
     }
   | {
       readonly status: "ABSENT";
+    }
+  | {
+      readonly status: "MALFORMED";
     }
   | {
       readonly status: "UNAVAILABLE";
