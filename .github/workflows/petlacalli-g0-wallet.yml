@@ -1,0 +1,124 @@
+name: Petlacalli G0 - Wallet 76a87922
+on:
+  push:
+    branches: ['verify/petlacalli-g0-wallet-76a87922']
+    paths: ['.github/workflows/petlacalli-g0-wallet.yml']
+permissions:
+  contents: read
+  packages: read
+jobs:
+  reproducibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WALLET: 76a8792210b3f85a9639fa883e4a938e71a3972a
+      LOCK: a93100839582bafcac2c8af9e19bd1041c97b3421e6f7f2ae66d7d935def6001
+      MEMO_SRI: sha512-PabG6ix+v3W41fISz10NLRzwQbv9U6hTOrTjW5RHGCEATFlwMzXPhNfd6tcsaWBmk4/ncNw+9SLKJcmA+VgIkA==
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.18.0'
+      - name: Pin npm and fetch two clean source trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/tool" --no-audit --no-fund --ignore-scripts npm@11.21.3
+          echo "$RUNNER_TEMP/tool/node_modules/.bin" >> "$GITHUB_PATH"
+          for n in A B; do
+            git init -q "$n/src"
+            (
+              cd "$n/src"
+              git fetch -q --depth=1 https://github.com/xolosArmy/RMZWallet.git "$WALLET"
+              git checkout -q --detach FETCH_HEAD
+              test "$(git rev-parse HEAD)" = "$WALLET"
+              test "$(git ls-files | wc -l)" -eq 499
+              test -z "$(git status --porcelain)"
+              echo "$LOCK  package-lock.json" | sha256sum -c -
+              test ! -e node_modules && test ! -e dist
+              node -e 'const m=require("./package-lock.json").packages["node_modules/@xolosarmy/tonalli-memo-protocol"];if(m.version!=="0.2.0" || m.integrity!==process.env.MEMO_SRI) process.exit(1)'
+            )
+          done
+      - name: Download exact package with read-only access
+        shell: bash
+        env:
+          PACKAGE_READER: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url='https://npm.pkg.github.com/download/@xolosarmy/tonalli-memo-protocol/0.2.0/64de7b988b697429b982e27bb5a202d2133d5cfe'
+          for n in A B; do
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-time 90 --retry 2 \
+              -H "Authorization: Bearer $PACKAGE_READER" "$url" -o "$n/memo.tgz"
+            test "sha512-$(openssl dgst -sha512 -binary "$n/memo.tgz" | openssl base64 -A)" = "$MEMO_SRI"
+            sha256sum "$n/memo.tgz"
+          done
+          cmp A/memo.tgz B/memo.tgz
+      - name: Build twice in clean environments without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Wallet $WALLET / package-lock.json $LOCK"
+          echo "Memo $MEMO_SRI"
+          for n in A B; do
+            mkdir "$n/home"
+            cat > "$n/build.sh" <<'BUILD'
+          set -euo pipefail
+          test "$(node -v)" = v24.18.0
+          test "$(npm -v)" = 11.21.3
+          node -v && npm -v
+          cd src
+          node scripts/assert-supported-node-runtime.mjs
+          node scripts/verify-agent-handoff-core-pin.mjs
+          echo "$LOCK  package-lock.json" | sha256sum -c -
+          export npm_config_cache="$HOME/npm-cache"
+          npm cache add "$PWD/../memo.tgz" --ignore-scripts --no-audit --no-fund
+          # Core needs prepare to generate its published entry points.
+          npm ci --no-audit --no-fund --prefer-offline
+          node - <<'NODE'
+          const fs=require('node:fs'), assert=require('node:assert/strict');
+          for (const name of ['tonalli-core','tonalli-memo-protocol']) {
+            const dir='node_modules/@xolosarmy/'+name;
+            const p=JSON.parse(fs.readFileSync(dir+'/package.json','utf8'));
+            assert.equal(p.name,'@xolosarmy/'+name);
+            assert.equal(p.version,'0.2.0');
+            assert(fs.existsSync(dir+'/dist/index.js'));
+            assert(fs.existsSync(dir+'/dist/index.d.ts'));
+            console.log(p.name,p.version,'license:',p.license||'unspecified','notices:',fs.readdirSync(dir).filter(x=>/^(license|notice|copying)/i.test(x)));
+          }
+          NODE
+          (cd node_modules/@xolosarmy/tonalli-core/dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > ../core.sha256
+          (cd node_modules/@xolosarmy/tonalli-memo-protocol && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > ../memo.sha256
+          test ! -e dist
+          npm run build
+          test -s dist/index.html
+          (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > ../dist.sha256
+          wc -l ../dist.sha256
+          sha256sum ../dist.sha256 ../core.sha256 ../memo.sha256
+          cat ../dist.sha256
+          npm run typecheck
+          VITE_CHRONIK_URL=http://127.0.0.1:1 VITE_AGORA_CHRONIK_URL=http://127.0.0.1:1 \
+            node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1 \
+            src/domain/nftCollections.test.ts src/domain/nftMintArchitecture.test.ts \
+            src/services/nftService.ownership.test.ts src/services/nftEvidenceExtractor.test.ts \
+            src/features/nftVerification/nftVerification.test.ts src/services/derivationProfiles.test.ts \
+            src/services/coinbaseMaturity.test.ts src/integrations/tonalliMemo/recovery/tm1ChronikRecoveryObserver.test.ts
+          echo "$LOCK  package-lock.json" | sha256sum -c -
+          git diff --exit-code --quiet HEAD --
+          BUILD
+            echo "::group::Clean build $n"
+            (cd "$n" && env -i PATH="$PATH" HOME="$PWD/home" TMPDIR="$PWD/home" CI=true \
+              TZ=UTC LC_ALL=C.UTF-8 LOCK="$LOCK" GIT_TERMINAL_PROMPT=0 \
+              GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf \
+              GIT_CONFIG_VALUE_0=ssh://git@github.com/ bash build.sh) && echo PASS > "$n/status" || echo FAIL > "$n/status"
+            echo "::endgroup::"
+          done
+          rc=0
+          for file in core.sha256 memo.sha256 dist.sha256; do
+            if test -s "A/$file" && test -s "B/$file" && diff -u "A/$file" "B/$file"; then
+              echo "MATCH $file $(sha256sum "A/$file")"
+            else
+              echo "MISMATCH OR MISSING $file"
+              rc=1
+            fi
+          done
+          grep -qx PASS A/status && grep -qx PASS B/status || rc=1
+          exit "$rc"
