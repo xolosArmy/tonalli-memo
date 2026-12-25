@@ -96,7 +96,7 @@ jobs:
           cat ../dist.sha256
           npm run typecheck
           VITE_CHRONIK_URL=http://127.0.0.1:1 VITE_AGORA_CHRONIK_URL=http://127.0.0.1:1 \
-            node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1 \
+            node_modules/.bin/vitest run --maxWorkers=2 \
             src/domain/nftCollections.test.ts src/domain/nftMintArchitecture.test.ts \
             src/services/nftService.ownership.test.ts src/services/nftEvidenceExtractor.test.ts \
             src/features/nftVerification/nftVerification.test.ts src/services/derivationProfiles.test.ts \
